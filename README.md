@@ -176,22 +176,25 @@ The app also attempts auto-discovery in common Windows install paths.
 
 ## Configuration
 
-Current app-level config is in `app.py`:
+Sensitive app configuration is loaded from the local `.env` file in the project root.
+The file is excluded from Git. Set these values before starting the app:
 
-- Flask secret key
-- Mail server settings (Gmail SMTP)
-- Allowed file extensions
-- Upload and output folders
-- Default login credentials
-
-Important variables currently present in code:
-
-- `MAIL_USERNAME`
-- `MAIL_PASSWORD`
+- `FLASK_SECRET_KEY`
+- `MAIL_USERNAME` (the Gmail address used as the sender)
+- `MAIL_PASSWORD` (a Google app password, not your normal account password)
 - `VALID_USER`
 - `VALID_PASS`
 
-For production, move secrets to environment variables.
+Set the mail credentials in `.env` using this format:
+
+```dotenv
+MAIL_USERNAME=your-address@gmail.com
+MAIL_PASSWORD=your-16-character-google-app-password
+```
+
+To create the app password, enable 2-Step Verification on the Google Account, then open **Security > App passwords** and create one for SecureTrace. Enter the generated password without spaces. Keep `.env` private, never commit it, and restart the app after changing its values.
+
+Install `python-dotenv` in the active environment so the app can load `.env`.
 
 ## Running the App
 
@@ -205,10 +208,7 @@ Default URL:
 
 ## Authentication
 
-Default login configured in app:
-
-- Username: `admin`
-- Password: `securetrace123`
+Use the username and password configured by `VALID_USER` and `VALID_PASS` in `.env`.
 
 ## API Endpoints
 
