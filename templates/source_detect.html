@@ -30,6 +30,7 @@
                 id="suspectImage"
                 name="suspect_image"
                 accept=".png,.jpg,.jpeg,.webp,.bmp"
+                multiple
                 required
                 style="width: 100%; padding: 10px; margin-bottom: 12px;"
             >
@@ -51,6 +52,14 @@
 </div>
 
 <script>
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+}[character]));
+
 document.getElementById('detectForm').addEventListener('submit', async (e) => {
     e.preventDefault();
 
@@ -75,19 +84,41 @@ document.getElementById('detectForm').addEventListener('submit', async (e) => {
 
         if (result.success) {
             const layers = Object.keys(result.layers || {});
+            const detectionMethod = result.detection_method === 'SHA256_Exact_File_Fingerprint'
+                ? 'Exact SHA-256 file fingerprint'
+                : 'Stored watermark signature comparison';
+            const watermarkMethod = result.watermark_method === 'hmac_dual_layer_whitespace_comment_v1'
+                ? 'HMAC-derived dual layer: trailing whitespace + comment markers'
+                : escapeHtml(result.watermark_method || 'Recorded watermark method');
+            const evidenceExplanation = result.detection_method === 'SHA256_Exact_File_Fingerprint'
+                ? 'The uploaded file exactly matches a saved personalized copy. Renaming the file does not affect this match.'
+                : 'Recovered watermark bits were compared with the signatures saved for each personalized copy; the original distributed filename is used for attribution.';
             document.getElementById('result').innerHTML = `
                 <div style="background: #d4edda; color: #155724; padding: 20px; border-radius: 10px; margin-top: 20px;">
-                    <h3>✅ LEAK ATTRIBUTED</h3>
-                    <strong>Leaked by:</strong> ${result.leaked_by}<br>
-                    <strong>Name:</strong> ${result.name}<br>
-                    <strong>Confidence:</strong> ${result.confidence}<br>
-                    <strong>Recovered Layers:</strong> ${layers.length ? layers.join(', ') : 'none'}
+                    <h3>✅ TRACKED COPY MATCHED</h3>
+                    <strong>Assigned recipient:</strong> ${escapeHtml(result.name)}<br>
+                    <strong>Recipient ID:</strong> ${escapeHtml(result.leaked_by)}<br>
+                    <strong>Original source file:</strong> ${escapeHtml(result.matched_source || result.filename)}<br>
+                    <strong>Match confidence:</strong> ${escapeHtml(result.confidence)}<br>
+                    <strong>Detection method:</strong> ${detectionMethod}<br>
+                    <strong>Watermark method:</strong> ${watermarkMethod}
+                    ${layers.length ? `<br><strong>Recovered layers:</strong> ${layers.map(escapeHtml).join(', ')}` : ''}
+                    ${result.decision_margin !== undefined ? `<br><strong>Lead over next candidate:</strong> ${escapeHtml(result.decision_margin)} points` : ''}
+                    <div style="background: #fff; color: #243447; padding: 12px; border-radius: 8px; margin-top: 12px;">
+                        <strong>Evidence basis</strong>
+                        <p style="color: #243447; margin: 6px 0;">${evidenceExplanation}</p>
+                        <small style="color: #46566b;">The recipient is the person associated with this tracked copy; this result alone does not establish who physically redistributed it.</small>
+                    </div>
                 </div>
             `;
         } else {
+            const best = result.best_candidate;
+            const bestCandidate = best
+                ? `<br><strong>Top candidate (not attributed):</strong> ${escapeHtml(best.name)} (${escapeHtml(best.score)}%; margin ${escapeHtml(best.decision_margin)} points)`
+                : '';
             document.getElementById('result').innerHTML = `
                 <div style="background: #f8d7da; color: #721c24; padding: 20px; border-radius: 10px; margin-top: 20px;">
-                    ❌ ${result.message || 'No watermark detected'}
+                    ❌ ${escapeHtml(result.message || 'No watermark detected')}${bestCandidate}
                 </div>
             `;
         }
@@ -104,13 +135,14 @@ document.getElementById('photoDetectForm').addEventListener('submit', async (e) 
     e.preventDefault();
 
     const imageInput = document.getElementById('suspectImage');
-    if (!imageInput.files.length) {
+    const imageFiles = Array.from(imageInput.files);
+    if (!imageFiles.length) {
         return;
     }
 
     const sourceName = document.getElementById('sourceName').value.trim();
     const formData = new FormData();
-    formData.append('suspect_image', imageInput.files[0]);
+    imageFiles.forEach((imageFile) => formData.append('suspect_image', imageFile));
     if (sourceName) {
         formData.append('source_name', sourceName);
     }
@@ -127,25 +159,37 @@ document.getElementById('photoDetectForm').addEventListener('submit', async (e) 
         const result = await response.json();
 
         if (result.success) {
+            const photoMethod = result.detection_method === 'Semantic_Comment_Signature_OCR'
+                ? 'OCR matched the recipient-specific comment marker sequence'
+                : 'OCR-recovered watermark bits matched the stored HMAC signature';
             document.getElementById('photoResult').innerHTML = `
                 <div style="background: #d4edda; color: #155724; padding: 20px; border-radius: 10px; margin-top: 20px;">
-                    <h3>✅ PHOTO ATTRIBUTED</h3>
-                    <strong>Leaked by:</strong> ${result.leaked_by}<br>
-                    <strong>Name:</strong> ${result.name}<br>
-                    <strong>Matched Source:</strong> ${result.matched_source}<br>
-                    <strong>Confidence:</strong> ${result.confidence}<br>
-                    <strong>OCR Characters:</strong> ${result.ocr_chars}
+                    <h3>✅ PHOTO SOURCE MATCHED</h3>
+                    <strong>Tracked recipient:</strong> ${escapeHtml(result.name)}<br>
+                    <strong>Recipient ID:</strong> ${escapeHtml(result.leaked_by)}<br>
+                    <strong>Matched source:</strong> ${escapeHtml(result.matched_source)}<br>
+                    <strong>Match score:</strong> ${escapeHtml(result.confidence)} (evidence score, not a probability)<br>
+                    <strong>Detection method:</strong> ${photoMethod}<br>
+                    <strong>Watermark method:</strong> ${escapeHtml(result.watermark_method)}<br>
+                    <strong>Unique markers recovered:</strong> ${escapeHtml(result.signature_symbols_recovered)}<br>
+                    <strong>Signature agreement:</strong> ${escapeHtml(result.signature_confidence)}%<br>
+                    <strong>Lead over next candidate:</strong> ${escapeHtml(result.decision_margin)} points<br>
+                    <strong>OCR characters:</strong> ${escapeHtml(result.ocr_chars)}
+                    <br><strong>Images analyzed:</strong> ${escapeHtml(result.images_analyzed)}
+                    ${result.images_skipped ? `<br><strong>Unreadable images:</strong> ${escapeHtml(result.images_skipped)}` : ''}
+                    <p style="margin-bottom: 0;">The tail markers are non-executable comments. Their sequence encodes recipient- and file-specific watermark bits; the system attributes only when the recovered evidence is strong and clearly separated from other candidates.</p>
                 </div>
             `;
         } else {
             const missing = (result.missing || []).join(', ');
             const best = result.best_candidate;
             const bestHtml = best ?
-                `<br><strong>Best Candidate:</strong> ${best.email} (${best.score}%)` : '';
+                `<br><strong>Top candidate (not attributed):</strong> ${escapeHtml(best.name)} (${escapeHtml(best.score)}%; margin ${escapeHtml(best.decision_margin)} points)` : '';
             document.getElementById('photoResult').innerHTML = `
                 <div style="background: #f8d7da; color: #721c24; padding: 20px; border-radius: 10px; margin-top: 20px;">
                     ❌ ${result.message || 'Photo watermark detection failed'}
                     ${bestHtml}
+                    ${result.images_analyzed !== undefined ? `<br><strong>Images analyzed:</strong> ${escapeHtml(result.images_analyzed)}` : ''}
                     ${missing ? `<br><strong>Missing:</strong> ${missing}` : ''}
                 </div>
             `;

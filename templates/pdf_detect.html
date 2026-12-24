@@ -18,6 +18,14 @@
 </div>
 
 <script>
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+}[character]));
+
 document.getElementById('detectForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const formData = new FormData();
@@ -32,11 +40,28 @@ document.getElementById('detectForm').addEventListener('submit', async (e) => {
         const result = await response.json();
         
         if (result.success) {
+            const exactHashMatch = result.detection_method === 'SHA256_File_Fingerprint';
+            const evidenceTitle = exactHashMatch ? 'Exact SHA-256 fingerprint match' : 'Employee-specific watermark verified';
+            const evidenceDescription = exactHashMatch
+                ? 'The uploaded PDF fingerprint exactly matches the fingerprint saved for this personalized copy. Even a small file change normally produces a different fingerprint.'
+                : 'The embedded forensic watermark was extracted and successfully matched to this employee and document record.';
+            const matchedPdf = result.matched_pdf ? escapeHtml(result.matched_pdf) : 'Recorded document';
+            const hashEvidence = exactHashMatch && result.forensic_data?.suspect_hash
+                ? `<details style="margin-top: 8px;"><summary>View matching SHA-256 fingerprint</summary><code style="overflow-wrap: anywhere;">${escapeHtml(result.forensic_data.suspect_hash)}</code></details>`
+                : '';
+
             document.getElementById('result').innerHTML = `
                 <div style="background: #d4edda; color: #155724; padding: 20px; border-radius: 10px; margin-top: 20px;">
-                    <h3>✅ LEAK CONFIRMED!</h3>
-                    <strong>Leaked by:</strong> ${result.leaked_by}<br>
-                    <strong>Confidence:</strong> ${result.confidence}
+                    <h3>✅ TRACKED COPY MATCHED</h3>
+                    <strong>Tracked recipient:</strong> ${escapeHtml(result.name || result.leaked_by)}<br>
+                    <strong>Matched PDF:</strong> ${matchedPdf}<br>
+                    <strong>Match confidence:</strong> ${escapeHtml(result.confidence)}
+                    <div class="pdf-evidence-panel" style="background: #fff; color: #243447; padding: 14px; border-radius: 8px; margin-top: 14px;">
+                        <strong>${evidenceTitle}</strong>
+                        <p style="margin: 6px 0;">${evidenceDescription}</p>
+                        ${hashEvidence}
+                        <small class="evidence-caveat">The 100% score means the system found an exact recorded match. It identifies the tracked copy and its assigned recipient, but does not by itself prove who physically shared it.</small>
+                    </div>
                 </div>
             `;
         } else {

@@ -164,6 +164,60 @@ body {
     color: rgba(234, 242, 255, 0.85);
 }
 
+.card .pdf-evidence-panel p,
+.card .pdf-evidence-panel small,
+.card .pdf-evidence-panel summary,
+.card .pdf-evidence-panel code {
+    color: #243447;
+}
+
+.pdf-evidence-panel summary {
+    cursor: pointer;
+}
+
+.pdf-evidence-panel code {
+    display: block;
+    margin-top: 8px;
+    overflow-wrap: anywhere;
+}
+
+.pdf-evidence-panel .evidence-caveat {
+    display: block;
+    margin-top: 10px;
+    color: #46566b;
+}
+
+.file-drop-zone {
+    border: 1px dashed #7890a8;
+    border-radius: 8px;
+    background: #fff;
+    padding: 10px 12px;
+    margin-bottom: 14px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.file-drop-zone.is-drag-over {
+    border-color: #075fc5;
+    background: #edf6ff;
+}
+
+.file-drop-zone input[type="file"] {
+    display: block;
+    width: 100%;
+    cursor: pointer;
+}
+
+.file-drop-prompt {
+    color: #26384b;
+    font-weight: 600;
+}
+
+.file-drop-selection {
+    color: #526174;
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
+}
+
 h1 {
     text-align: center;
     color: #2c3e50;

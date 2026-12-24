@@ -9,6 +9,8 @@ __pycache__/
 instance/
 leaks/
 temp_images.zip
+.env
+.env.*
 
 # PDFs (all test/sample files)
 *.pdf

@@ -16,7 +16,15 @@ from difflib import SequenceMatcher
 
 _SECRET = "securetrace-source-v1"
 _WS_BITS = 32
-_COMMENT_BITS = 12
+_COMMENT_BITS = 24
+
+_SEMANTIC_MARKERS = {
+    "note": ("00", "Validate inputs before processing"),
+    "check": ("01", "Normalize values before comparison"),
+    "review": ("10", "Keep output ordering deterministic"),
+    "record": ("11", "Retain audit context for later review"),
+}
+_MARKER_BITS_TO_LABEL = {bits: label for label, (bits, _) in _SEMANTIC_MARKERS.items()}
 
 
 _LANG_MAP = {
@@ -147,6 +155,10 @@ def _encode_comment_variants(lines: list[str], bits: str, lang: str) -> tuple[li
 
 
 def _decode_comment_variants(lines: list[str], lang: str) -> str:
+    semantic_labels = _extract_semantic_markers(lines)
+    if semantic_labels:
+        return "".join(_SEMANTIC_MARKERS[label][0] for label in semantic_labels)
+
     rx = _comment_line_regex(lang)
     bits: list[str] = []
 
@@ -165,11 +177,57 @@ def _decode_comment_variants(lines: list[str], lang: str) -> str:
     return "".join(bits)
 
 
+def _extract_semantic_markers(lines: list[str], tolerant: bool = False) -> list[str]:
+    labels = []
+    label_names = tuple(_SEMANTIC_MARKERS)
+
+    for line in lines:
+        if not tolerant:
+            match = re.match(
+                r"^\s*(?:#|//)\s*securetrace\s+(note|check|review|record)\s*:",
+                line,
+                re.IGNORECASE,
+            )
+            if match:
+                labels.append(match.group(1).lower())
+            continue
+
+        words = [re.sub(r"[^a-z]", "", word.lower()) for word in re.findall(r"[A-Za-z0-9]+", line)]
+        marker_index = next((
+            index for index, word in enumerate(words)
+            if word and SequenceMatcher(a=word, b="securetrace").ratio() >= 0.72
+        ), None)
+        if marker_index is None:
+            continue
+
+        for word in words[marker_index + 1:]:
+            matches = sorted(
+                ((SequenceMatcher(a=word, b=label).ratio(), label) for label in label_names),
+                reverse=True,
+            )
+            if matches and matches[0][0] >= 0.72:
+                labels.append(matches[0][1])
+                break
+
+    for block_size in range(len(labels) // 2, 0, -1):
+        if len(labels) % block_size:
+            continue
+        first_block = labels[:block_size]
+        if all(labels[offset:offset + block_size] == first_block for offset in range(0, len(labels), block_size)):
+            return first_block
+
+    return labels
+
+
 def _decode_comment_variants_ocr(lines: list[str]) -> str:
     """
     OCR fallback: decode only neutral filler tokens used by this engine.
     Accepts lines like '# note', '// review.', or even 'note.' after OCR cleanup.
     """
+    semantic_labels = _extract_semantic_markers(lines, tolerant=True)
+    if semantic_labels:
+        return "".join(_SEMANTIC_MARKERS[label][0] for label in semantic_labels)
+
     def _norm_word(w: str) -> str:
         w = w.lower()
         w = w.replace("0", "o").replace("1", "i").replace("3", "e").replace("5", "s")
@@ -208,29 +266,29 @@ def watermark_source(source_code: str, filename: str, employee_id: str, employee
     ws_encoded, ws_count = _encode_whitespace(lines, ws_bits)
     cm_encoded, cm_count = _encode_comment_variants(ws_encoded, cm_bits, lang)
 
-    if cm_count < len(cm_bits):
-        prefix = _COMMENT_PREFIX.get(lang, "#")
-        fillers: list[str] = []
-        missing = len(cm_bits) - cm_count
-        for j in range(missing):
-            bit = cm_bits[cm_count + j]
-            token = " note" if j % 2 == 0 else " review"
-            ending = "." if bit == "1" else ""
-            fillers.append(f"{prefix}{token}{ending}\n")
-        cm_encoded.extend(fillers)
-        cm_count = len(cm_bits)
+    prefix = _COMMENT_PREFIX.get(lang, "#")
+    photo_signature = [
+        _MARKER_BITS_TO_LABEL[cm_bits[index:index + 2]]
+        for index in range(0, len(cm_bits), 2)
+    ]
+    for label in photo_signature:
+        _, meaning = _SEMANTIC_MARKERS[label]
+        cm_encoded.append(f"{prefix} SecureTrace {label.upper()}: {meaning}.\n")
+    cm_count = len(cm_bits)
 
     watermarked = "".join(cm_encoded)
 
     metadata = {
+        "watermark_method": "hmac_dual_layer_semantic_comments_v2",
         "employee_name": employee_name,
         "filename": filename,
         "language": lang,
         "timestamp": datetime.utcnow().isoformat(),
         "ws_bits_embedded": ws_count,
         "comment_bits_embedded": cm_count,
-        "ws_signature": ws_bits[:16],
+        "ws_signature": ws_bits,
         "comment_signature": cm_bits,
+        "photo_signature": photo_signature,
         "recipient_hash": hashlib.sha256(employee_id.encode("utf-8")).hexdigest()[:16],
     }
     return watermarked, metadata
@@ -282,25 +340,11 @@ def extract_watermark(source_code: str, filename: str, ocr_mode: bool = False) -
 
 
 def _bit_match_ratio(expected: str, recovered: str) -> tuple[int, int, float]:
-    recovered_total = len(recovered)
-    total = min(len(expected), recovered_total)
+    total = min(len(expected), len(recovered))
     if total == 0:
         return 0, 0, 0.0
 
-    n = len(expected)
-    m = len(recovered)
-    dp = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        ei = expected[i - 1]
-        row = dp[i]
-        prev = dp[i - 1]
-        for j in range(1, m + 1):
-            if ei == recovered[j - 1]:
-                row[j] = prev[j - 1] + 1
-            else:
-                row[j] = row[j - 1] if row[j - 1] >= prev[j] else prev[j]
-
-    matches = min(dp[n][m], total)
+    matches = sum(expected[index] == recovered[index] for index in range(total))
     return matches, total, (matches / total)
 
 
@@ -349,6 +393,49 @@ def match_employee(extraction_result: dict, employee_id: str, filename_override:
     return ws_ok or cm_ok
 
 
+def score_stored_watermark(extraction_result: dict, metadata: dict) -> dict:
+    """Compare recovered signals with the signatures saved for one distributed copy."""
+    layers = extraction_result.get("layers", {})
+    embedded_ws = metadata.get("ws_bits_embedded")
+    expected_ws = metadata.get("ws_signature", "")
+    if isinstance(embedded_ws, int):
+        expected_ws = expected_ws[:embedded_ws]
+    expected_cm = metadata.get("comment_signature", "")
+    recovered_ws = layers.get("whitespace", {}).get("sample", "")
+    recovered_cm = layers.get("comment", {}).get("sample", "")
+
+    def layer_score(expected: str, recovered: str) -> tuple[int, int]:
+        if not expected or not recovered:
+            return 0, 0
+        recovered_signature = recovered[:len(expected)]
+        matched, _, _ = _bit_match_ratio(expected, recovered_signature)
+        return matched, len(expected)
+
+    ws_matched, ws_total = layer_score(expected_ws, recovered_ws)
+    cm_matched, cm_total = layer_score(expected_cm, recovered_cm)
+    ws_score = round(100 * ws_matched / ws_total) if ws_total else 0
+    cm_score = round(100 * cm_matched / cm_total) if cm_total else 0
+
+    if ws_total and cm_total:
+        score = round(ws_score * 0.7 + cm_score * 0.3)
+    elif ws_total:
+        score = ws_score
+    else:
+        score = cm_score
+
+    return {
+        "score": score,
+        "whitespace_score": ws_score,
+        "comment_score": cm_score,
+        "whitespace_bits_matched": ws_matched,
+        "whitespace_bits_compared": ws_total,
+        "whitespace_bits_recovered": len(recovered_ws),
+        "comment_bits_matched": cm_matched,
+        "comment_bits_compared": cm_total,
+        "comment_bits_recovered": len(recovered_cm),
+    }
+
+
 def extract_watermark_signature(source_code: str) -> list[str]:
     """Extract watermark marker sequence (# note, # review, etc.) from source code.
     
@@ -356,6 +443,10 @@ def extract_watermark_signature(source_code: str) -> list[str]:
     Used for cryptographic signature matching instead of text similarity.
     """
     lines = source_code.splitlines(keepends=False)
+    semantic_markers = _extract_semantic_markers(lines, tolerant=True)
+    if semantic_markers:
+        return semantic_markers
+
     markers = []
     
     for line in lines:

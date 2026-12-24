@@ -44,7 +44,7 @@
         </div>
         
         <button id="sendBtn" class="btn btn-success" style="width: 100%; padding: 25px; font-size: 20px;" disabled>
-            📧 Send to Selected Employees (sakthidinesh1234@gmail.com)
+            📧 Send to Selected Employees ({{ sender }})
         </button>
         <div id="sendStatus"></div>
     </div>
@@ -54,6 +54,7 @@
 </div>
 
 <script>
+const senderAddress = {{ sender|tojson }};
 let pdfUploaded = false;
 let watermarked = false;
 
@@ -150,7 +151,7 @@ document.getElementById('sendBtn').addEventListener('click', async function() {
         const result = await response.json();
         
         if (result.success) {
-            alert(`✅ ${result.sent}/${result.total} emails sent from sakthidinesh1234@gmail.com!`);
+            alert(`✅ ${result.sent}/${result.total} emails sent from ${senderAddress}!`);
             document.getElementById('sendStatus').innerHTML = 
                 `<div class="alert alert-success">✅ ${result.sent} emails sent successfully!</div>`;
         } else {
@@ -161,7 +162,7 @@ document.getElementById('sendBtn').addEventListener('click', async function() {
     }
     
     this.disabled = false;
-    this.textContent = '📧 Send to Selected Employees (sakthidinesh1234@gmail.com)';
+    this.textContent = `📧 Send to Selected Employees (${senderAddress})`;
 });
 </script>
 {% endblock %}

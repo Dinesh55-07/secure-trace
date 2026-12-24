@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify
 from flask_cors import CORS
+from dotenv import load_dotenv
 from werkzeug.utils import secure_filename
 from flask_mail import Mail, Message
 import os
@@ -16,8 +17,8 @@ from difflib import SequenceMatcher
 from source_watermark_engine import (
     watermark_source,
     extract_watermark,
-    match_employee,
     score_employee_match,
+    score_stored_watermark,
     detect_language,
     extract_watermark_signature,
     compare_watermark_signatures,
@@ -26,12 +27,19 @@ from photo_source_forensics import analyze_source_photo
 from pdf_steganography import watermark_pdf as steg_watermark_pdf, detect_watermark_in_pdf, match_watermark_to_employee
 
 
+load_dotenv()
+
+required_settings = ('FLASK_SECRET_KEY', 'MAIL_USERNAME', 'MAIL_PASSWORD', 'VALID_USER', 'VALID_PASS')
+missing_settings = [name for name in required_settings if not os.environ.get(name)]
+if missing_settings:
+    raise RuntimeError(f"Missing required .env settings: {', '.join(missing_settings)}")
+
 app = Flask(__name__)
 CORS(app)
-app.secret_key = 'securetrace-v2-2026-super-secret-key'
+app.secret_key = os.environ['FLASK_SECRET_KEY']
 
-MAIL_USERNAME = 'sakthidinesh9751@gmail.com'  
-MAIL_PASSWORD = 'hiap xadb txmf auel'
+MAIL_USERNAME = os.environ['MAIL_USERNAME']
+MAIL_PASSWORD = os.environ['MAIL_PASSWORD']
 
 UPLOAD_FOLDER = 'uploads'
 WATERMARKED_FOLDER = 'watermarked_pdfs'
@@ -53,8 +61,8 @@ app.config['MAIL_USERNAME'] = MAIL_USERNAME
 app.config['MAIL_PASSWORD'] = MAIL_PASSWORD
 mail = Mail(app)
 
-VALID_USER = 'admin'
-VALID_PASS = 'securetrace123'
+VALID_USER = os.environ['VALID_USER']
+VALID_PASS = os.environ['VALID_PASS']
 ALLOWED_EXTENSIONS = {'pdf'}
 ALLOWED_SOURCE_EXTENSIONS = {'py', 'js', 'ts', 'java', 'cpp', 'cc', 'cxx', 'c', 'h', 'hpp'}
 ALLOWED_IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'bmp'}
@@ -201,7 +209,7 @@ def dashboard():
 @app.route('/pdf-send')
 @login_required
 def pdf_send():
-    return render_template('pdf_send.html', employees=get_employees_list())
+    return render_template('pdf_send.html', employees=get_employees_list(), sender=MAIL_USERNAME)
 
 @app.route('/employees', methods=['GET', 'POST'])
 @login_required
@@ -295,11 +303,9 @@ def detect_pdf_watermark():
         file = request.files['suspect_pdf']
         filename = secure_filename(file.filename)
         
-        # Save uploaded file temporarily
         temp_path = os.path.join(PHOTO_UPLOAD_FOLDER, f"temp_{filename}")
         file.save(temp_path)
 
-        # Step 0: Fast exact-file attribution using SHA256 fingerprint.
         suspect_hash = _file_sha256(temp_path)
         conn = sqlite3.connect('securetrace.db')
         conn.row_factory = sqlite3.Row
@@ -335,7 +341,6 @@ def detect_pdf_watermark():
                     }
                 })
         
-        # Step 1: Extract watermark from PDF using LSB steganography
         success, extraction = detect_watermark_in_pdf(temp_path)
         
         if not success or not extraction:
@@ -346,16 +351,12 @@ def detect_pdf_watermark():
             })
         
         encrypted_watermark = extraction.get('encrypted_watermark')
-        
-        # Step 2: Try to match against all known employees
         cursor.execute('SELECT email, name FROM employees')
         employees = [dict(row) for row in cursor.fetchall()]
-        
         cursor.execute('SELECT DISTINCT document_name FROM watermark_logs')
         known_pdfs = [row[0] for row in cursor.fetchall()]
         conn.close()
         
-        # Prioritize likely filename candidates first to reduce decrypt attempts.
         uploaded_name = filename
         normalized_name = re.sub(r'\s*\(\d+\)(?=\.[^.]+$)', '', uploaded_name)
         candidate_pdfs = []
@@ -382,7 +383,6 @@ def detect_pdf_watermark():
                         'decrypted_data': decrypted,
                         'confidence': '100%'
                     }
-                    # Early exit on first valid decryption match.
                     return jsonify({
                         'success': True,
                         'leaked_by': best_match['employee_email'],
@@ -607,6 +607,9 @@ def watermark_source_api():
             with open(output_path, 'w', encoding='utf-8', newline='') as wf:
                 wf.write(wm_code)
 
+            metadata['file_sha256'] = hashlib.sha256(wm_code.encode('utf-8')).hexdigest()
+            metadata['hash_algorithm'] = 'sha256'
+
             cursor.execute('''
                 INSERT INTO source_watermark_logs
                 (employee_email, employee_name, filename, language, watermarked_file, watermark_metadata)
@@ -708,44 +711,114 @@ def detect_source_watermark():
             return jsonify({'error': 'Invalid source file type'}), 400
 
         filename = secure_filename(file.filename)
-        source_text = file.read().decode('utf-8', errors='replace')
-
-        extraction = extract_watermark(source_text, filename)
-        if extraction.get('confidence', 0) == 0:
-            return jsonify({'success': False, 'message': 'No source watermark detected'})
+        source_bytes = file.read()
+        suspect_hash = hashlib.sha256(source_bytes).hexdigest()
 
         conn = sqlite3.connect('securetrace.db')
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        cursor.execute('SELECT email, name FROM employees')
-        employees = [dict(row) for row in cursor.fetchall()]
+        cursor.execute('''
+            SELECT employee_email, employee_name, filename, watermarked_file, watermark_metadata
+            FROM source_watermark_logs
+            ORDER BY id DESC
+        ''')
+        watermark_rows = [dict(row) for row in cursor.fetchall()]
         conn.close()
 
-        matched_employee = None
-        for emp in employees:
-            if match_employee(extraction, emp['email']):
-                matched_employee = emp
-                break
+        candidates = []
+        for row in watermark_rows:
+            try:
+                metadata = json.loads(row.get('watermark_metadata') or '{}')
+            except (TypeError, json.JSONDecodeError):
+                metadata = {}
 
-        if matched_employee:
+            recorded_hash = metadata.get('file_sha256')
+            if not recorded_hash and os.path.isfile(row['watermarked_file']):
+                recorded_hash = _file_sha256(row['watermarked_file'])
+            method = metadata.get('watermark_method') or 'hmac_dual_layer_whitespace_comment_v1'
+            candidates.append((row, metadata, method))
+
+            if recorded_hash and recorded_hash == suspect_hash:
+                return jsonify({
+                    'success': True,
+                    'filename': filename,
+                    'matched_source': row['filename'],
+                    'leaked_by': row['employee_email'],
+                    'name': row['employee_name'],
+                    'confidence': '100%',
+                    'detection_method': 'SHA256_Exact_File_Fingerprint',
+                    'watermark_method': method,
+                    'evidence': 'The uploaded file hash exactly matches the saved employee-specific watermarked copy.'
+                })
+
+        source_text = source_bytes.decode('utf-8', errors='replace')
+        ranked_by_employee = {}
+        watermark_signal_found = False
+        for row, metadata, method in candidates:
+            if method not in {
+                'hmac_dual_layer_whitespace_comment_v1',
+                'hmac_dual_layer_semantic_comments_v2',
+            }:
+                continue
+            if not metadata.get('ws_signature') and not metadata.get('comment_signature'):
+                continue
+
+            candidate_extraction = extract_watermark(source_text, row['filename'])
+            if candidate_extraction.get('confidence', 0) == 0:
+                continue
+            watermark_signal_found = True
+            score_info = score_stored_watermark(candidate_extraction, metadata)
+            if (
+                score_info['whitespace_bits_recovered'] < 12
+                and score_info['comment_bits_recovered'] < 8
+            ):
+                continue
+
+            candidate = {
+                'employee_email': row['employee_email'],
+                'employee_name': row['employee_name'],
+                'filename': row['filename'],
+                'score': score_info['score'],
+                'score_info': score_info,
+                'watermark_method': method,
+                'extraction': candidate_extraction,
+            }
+            previous = ranked_by_employee.get(row['employee_email'])
+            if previous is None or candidate['score'] > previous['score']:
+                ranked_by_employee[row['employee_email']] = candidate
+
+        ranked = sorted(ranked_by_employee.values(), key=lambda item: item['score'], reverse=True)
+        best = ranked[0] if ranked else None
+        second_score = ranked[1]['score'] if len(ranked) > 1 else 0
+        margin = best['score'] - second_score if best else 0
+        if best and best['score'] >= 90 and margin >= 12:
             return jsonify({
                 'success': True,
                 'filename': filename,
-                'leaked_by': matched_employee['email'],
-                'name': matched_employee['name'],
-                'confidence': f"{extraction.get('confidence', 0)}%",
-                'layers': extraction.get('layers', {}),
-                'emp_hex': extraction.get('emp_hex')
+                'matched_source': best['filename'],
+                'leaked_by': best['employee_email'],
+                'name': best['employee_name'],
+                'confidence': f"{best['score']}%",
+                'detection_method': 'Stored_Watermark_Signature_Comparison',
+                'watermark_method': best['watermark_method'],
+                'decision_margin': margin,
+                'layers': best['extraction'].get('layers', {}),
+                'score_details': best['score_info']
             })
 
         return jsonify({
-            'success': True,
-            'filename': filename,
-            'leaked_by': 'Unknown employee',
-            'name': 'Not matched in employee database',
-            'confidence': f"{extraction.get('confidence', 0)}%",
-            'layers': extraction.get('layers', {}),
-            'emp_hex': extraction.get('emp_hex')
+            'success': False,
+            'message': (
+                'Watermark signals were found, but the employee match is ambiguous. No employee was attributed.'
+                if watermark_signal_found else 'No source watermark detected'
+            ),
+            'best_candidate': {
+                'name': best['employee_name'],
+                'filename': best['filename'],
+                'score': best['score'],
+                'decision_margin': margin
+            } if best and watermark_signal_found else None,
+            'layers': best['extraction'].get('layers', {}) if best and watermark_signal_found else {}
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -754,170 +827,163 @@ def detect_source_watermark():
 @app.route('/api/detect-source-photo', methods=['POST'])
 @login_required
 def detect_source_photo():
-    temp_path = None
+    temp_paths = []
     try:
-        if 'suspect_image' not in request.files:
-            return jsonify({'error': 'No image uploaded'}), 400
-
-        file = request.files['suspect_image']
-        if file.filename == '' or not allowed_image_file(file.filename):
-            return jsonify({'error': 'Invalid image type'}), 400
+        image_files = [file for file in request.files.getlist('suspect_image') if file and file.filename]
+        if not image_files:
+            return jsonify({'success': False, 'message': 'No image uploaded'}), 400
+        if len(image_files) > 10:
+            return jsonify({'success': False, 'message': 'Upload no more than 10 images per analysis'}), 400
+        if any(not allowed_image_file(file.filename) for file in image_files):
+            return jsonify({'success': False, 'message': 'Invalid image type'}), 400
 
         source_name_hint = request.form.get('source_name', '').strip()
         guessed_source_name = source_name_hint or 'suspect.py'
-        safe_name = secure_filename(file.filename)
-        ts = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
-        temp_path = os.path.join(PHOTO_UPLOAD_FOLDER, f'{ts}_{safe_name}')
-        file.save(temp_path)
+        ocr_texts = []
+        skipped_images = 0
+        for image_index, image_file in enumerate(image_files):
+            safe_name = secure_filename(image_file.filename)
+            timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+            temp_path = os.path.join(PHOTO_UPLOAD_FOLDER, f'{timestamp}_{image_index}_{safe_name}')
+            temp_paths.append(temp_path)
+            image_file.save(temp_path)
 
-        analysis = analyze_source_photo(temp_path, guessed_source_name=guessed_source_name)
-        if not analysis.get('success'):
-            if analysis.get('missing'):
-                return jsonify({
-                    'success': False,
-                    'message': 'Photo OCR dependencies missing',
-                    'missing': analysis.get('missing')
-                }), 500
-            return jsonify({'success': False, 'message': analysis.get('error', 'Photo analysis failed')}), 500
+            analysis = analyze_source_photo(temp_path, guessed_source_name=guessed_source_name)
+            if not analysis.get('success'):
+                if analysis.get('missing'):
+                    return jsonify({
+                        'success': False,
+                        'message': 'Photo OCR dependencies missing',
+                        'missing': analysis['missing']
+                    }), 500
+                skipped_images += 1
+                continue
 
-        extraction = analysis.get('extraction', {})
+            image_text = analysis.get('ocr_text', '').strip()
+            if image_text:
+                ocr_texts.append(image_text)
+
+        if not ocr_texts:
+            return jsonify({
+                'success': False,
+                'message': 'No readable source text was recovered from the uploaded images',
+                'images_analyzed': 0,
+                'images_skipped': skipped_images
+            })
+
+        ocr_text = '\n'.join(ocr_texts)
+        extraction = extract_watermark(ocr_text, guessed_source_name, ocr_mode=True)
         ws_bits = extraction.get('layers', {}).get('whitespace', {}).get('bits_recovered', 0)
         cm_bits = extraction.get('layers', {}).get('comment', {}).get('bits_recovered', 0)
         if extraction.get('confidence', 0) == 0 and ws_bits < 6 and cm_bits < 2:
             return jsonify({
                 'success': False,
                 'message': 'No watermark signal detected from OCR output',
-                'ocr_chars': analysis.get('ocr_chars', 0),
+                'ocr_chars': len(ocr_text),
+                'images_analyzed': len(ocr_texts),
+                'images_skipped': skipped_images,
                 'layers': extraction.get('layers', {}),
-                'ocr_preview': (analysis.get('ocr_text', '')[:400])
+                'ocr_preview': ocr_text[:400]
             })
 
         conn = sqlite3.connect('securetrace.db')
         conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute('''
-            SELECT s.employee_email, s.employee_name, s.filename, s.watermarked_file
-            FROM source_watermark_logs s
-            INNER JOIN (
-                SELECT employee_email, filename, MAX(id) AS latest_id
-                FROM source_watermark_logs
-                GROUP BY employee_email, filename
-            ) latest ON latest.latest_id = s.id
-        ''')
-        candidates = [dict(row) for row in cursor.fetchall()]
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT s.employee_email, s.employee_name, s.filename, s.watermarked_file, s.watermark_metadata
+                FROM source_watermark_logs s
+                INNER JOIN (
+                    SELECT employee_email, filename, MAX(id) AS latest_id
+                    FROM source_watermark_logs
+                    GROUP BY employee_email, filename
+                ) latest ON latest.latest_id = s.id
+            ''')
+            candidates = [dict(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
 
-        # STEP 1: Extract watermark signature from OCR'd text
-        ocr_text = analysis.get('ocr_text', '')
         ocr_signature = extract_watermark_signature(ocr_text)
-        
-        best = None
-        ranked = []
-        
-        for c in candidates:
-            # STEP 2: Extract signature from candidate's watermarked file
+        ranked_by_employee = {}
+        for candidate_row in candidates:
             try:
-                with open(c.get('watermarked_file', ''), 'r', encoding='utf-8', errors='replace') as f:
-                    candidate_file_text = f.read()
-                candidate_signature = extract_watermark_signature(candidate_file_text)
-            except (OSError, TypeError):
-                candidate_signature = []
-            
-            # STEP 3: Compare signatures cryptographically (PRIMARY MATCHING)
-            signature_confidence = compare_watermark_signatures(ocr_signature, candidate_signature)
-            
-            # STEP 4: Get traditional scoring metrics as fallback
-            score_info = score_employee_match(
-                extraction_result=extraction,
-                employee_id=c['employee_email'],
-                filename_override=c['filename']
+                watermark_metadata = json.loads(candidate_row.get('watermark_metadata') or '{}')
+            except (TypeError, json.JSONDecodeError):
+                watermark_metadata = {}
+
+            watermark_method = watermark_metadata.get('watermark_method', '')
+            stored_photo_signature = (
+                watermark_metadata.get('photo_signature', [])
+                if watermark_method == 'hmac_dual_layer_semantic_comments_v2'
+                else []
             )
-            wm_score = score_info['score']
-            text_similarity = _source_similarity_score(ocr_text, c.get('watermarked_file', ''))
-            
-            # SIGNATURE-FIRST RANKING:
-            # If signature confidence is high (>=70), use signature as primary metric
-            # Otherwise fall back to traditional weighted scoring
-            if signature_confidence >= 70:
-                # Strong signature match: prioritize this candidate
-                combined_score = int(signature_confidence)
-                # Add small boost from text for fine-ranking within high-confidence matches
-                combined_score = min(100, combined_score + (text_similarity * 0.1))
-                detection_method = 'Watermark_Signature_Match'
-            else:
-                # Weak or no signature match: use traditional 50/50 weighted score
-                combined_score = int((wm_score * 0.50) + (text_similarity * 0.50))
-                detection_method = 'Traditional_Scoring'
+            signature_score = compare_watermark_signatures(ocr_signature, stored_photo_signature)
+            bit_scores = score_employee_match(
+                extraction_result=extraction,
+                employee_id=candidate_row['employee_email'],
+                filename_override=candidate_row['filename']
+            )
+            bit_score = bit_scores['score']
+            combined_score = max(int(signature_score), bit_score)
 
-            # Boost for filename hint (only if signature match is weak)
-            if signature_confidence < 70 and source_name_hint and c['filename'].lower() == source_name_hint.lower():
-                combined_score = min(100, combined_score + 20)
-            
-            enriched = {
-                'email': c['employee_email'],
-                'name': c['employee_name'],
-                'filename': c['filename'],
-                'watermarked_file': c.get('watermarked_file'),
-                'score_info': score_info,
-                'wm_score': wm_score,
-                'text_similarity': text_similarity,
-                'signature_confidence': signature_confidence,
+            result_candidate = {
+                'email': candidate_row['employee_email'],
+                'name': candidate_row['employee_name'],
+                'filename': candidate_row['filename'],
+                'score_info': bit_scores,
+                'bit_score': bit_score,
+                'signature_score': signature_score,
                 'combined_score': combined_score,
-                'detection_method': detection_method,
+                'detection_method': (
+                    'Semantic_Comment_Signature_OCR'
+                    if signature_score >= 70 else 'HMAC_Bit_Comparison_OCR'
+                ),
+                'watermark_method': watermark_method or 'legacy_hmac_whitespace_comment_v1',
+                'signature_symbols_recovered': len(ocr_signature)
             }
-            ranked.append(enriched)
-            if best is None or combined_score > best['combined_score']:
-                best = enriched
+            previous = ranked_by_employee.get(candidate_row['employee_email'])
+            if previous is None or combined_score > previous['combined_score']:
+                ranked_by_employee[candidate_row['employee_email']] = result_candidate
 
-        ranked.sort(key=lambda x: (-x['combined_score'], -x['signature_confidence'], -x['wm_score']))
-
-        
-        top_candidates = [
-            {
-                'email': r['email'],
-                'name': r['name'],
-                'filename': r['filename'],
-                'score': r['combined_score'],
-                'wm_score': r['wm_score'],
-                'text_similarity': r['text_similarity'],
-                'signature_confidence': r['signature_confidence'],
-                'detection_method': r['detection_method'],
-                'score_details': r['score_info']
-            }
-            for r in ranked[:3]
-        ]
-
-        if not best:
+        ranked = sorted(
+            ranked_by_employee.values(),
+            key=lambda item: (item['combined_score'], item['signature_score'], item['bit_score']),
+            reverse=True
+        )
+        if not ranked:
             return jsonify({'success': False, 'message': 'No source watermark candidates found in logs'})
 
-        score_info = best['score_info']
-        score = best['combined_score']
-        has_min_evidence = (
-            score_info.get('ws_total', 0) >= 6
-            or score_info.get('cm_total', 0) >= 3
-            or score_info.get('cm_match_len', 0) >= 3
-        )
-        strong_comment_match = (
-            score_info.get('cm_match_len', 0) >= 3 and score_info.get('cm_ratio', 0) >= 0.66
-        )
+        best = ranked[0]
         second_score = ranked[1]['combined_score'] if len(ranked) > 1 else 0
-        margin = score - second_score
-        if ((score < 35 and not strong_comment_match) or not has_min_evidence) and margin < 6:
+        margin = best['combined_score'] - second_score
+        has_minimum_evidence = (
+            best['signature_symbols_recovered'] >= 8 and best['signature_score'] >= 80
+        ) or best['score_info'].get('ws_total', 0) >= 12 or best['score_info'].get('cm_total', 0) >= 12
+        top_candidates = [
+            {
+                'name': item['name'],
+                'filename': item['filename'],
+                'score': item['combined_score'],
+                'signature_score': item['signature_score'],
+                'bit_score': item['bit_score']
+            }
+            for item in ranked[:3]
+        ]
+
+        if best['combined_score'] < 80 or margin < 15 or not has_minimum_evidence:
             return jsonify({
                 'success': False,
                 'message': 'Attribution confidence too low from photo OCR',
                 'best_candidate': {
-                    'email': best['email'],
                     'name': best['name'],
                     'filename': best['filename'],
-                    'score': score,
-                    'wm_score': best['wm_score'],
-                    'text_similarity': best['text_similarity'],
-                    'score_details': score_info
+                    'score': best['combined_score'],
+                    'decision_margin': margin
                 },
-                'ocr_chars': analysis.get('ocr_chars', 0),
+                'images_analyzed': len(ocr_texts),
+                'images_skipped': skipped_images,
+                'ocr_chars': len(ocr_text),
                 'layers': extraction.get('layers', {}),
-                'ocr_preview': (analysis.get('ocr_text', '')[:400]),
                 'top_candidates': top_candidates
             })
 
@@ -927,24 +993,28 @@ def detect_source_photo():
             'leaked_by': best['email'],
             'name': best['name'],
             'matched_source': best['filename'],
-            'confidence': f"{score}%",
+            'confidence': f"{best['combined_score']}%",
             'decision_margin': margin,
-            'wm_score': best['wm_score'],
-            'text_similarity': best['text_similarity'],
+            'detection_method': best['detection_method'],
+            'watermark_method': best['watermark_method'],
+            'signature_confidence': best['signature_score'],
+            'signature_symbols_recovered': best['signature_symbols_recovered'],
+            'images_analyzed': len(ocr_texts),
+            'images_skipped': skipped_images,
+            'ocr_chars': len(ocr_text),
             'score_details': best['score_info'],
             'top_candidates': top_candidates,
-            'layers': extraction.get('layers', {}),
-            'ocr_chars': analysis.get('ocr_chars', 0),
-            'ocr_preview': (analysis.get('ocr_text', '')[:400])
+            'layers': extraction.get('layers', {})
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
     finally:
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+        for temp_path in temp_paths:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
 
 if __name__ == '__main__':

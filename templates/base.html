@@ -44,5 +44,60 @@
     </div>
 
     <script src="{{ url_for('static', filename='decrypted-text.js') }}"></script>
+    <script>
+    document.addEventListener('DOMContentLoaded', () => {
+        document.querySelectorAll('input[type="file"]').forEach((input) => {
+            const dropZone = document.createElement('div');
+            dropZone.className = 'file-drop-zone';
+            input.parentNode.insertBefore(dropZone, input);
+            dropZone.appendChild(input);
+
+            const prompt = document.createElement('div');
+            prompt.className = 'file-drop-prompt';
+            prompt.textContent = input.multiple
+                ? 'Drop images here or choose multiple files above'
+                : 'Drop a file here or choose it above';
+            dropZone.appendChild(prompt);
+
+            const selection = document.createElement('div');
+            selection.className = 'file-drop-selection';
+            dropZone.appendChild(selection);
+
+            const updateSelection = () => {
+                const names = Array.from(input.files).map((file) => file.name);
+                selection.textContent = names.length
+                    ? `${names.length} selected: ${names.join(', ')}`
+                    : 'No file selected';
+            };
+
+            const acceptedFile = (file) => {
+                const allowed = (input.accept || '').split(',').map((item) => item.trim().toLowerCase());
+                if (!allowed.length || !allowed[0]) return true;
+                const extension = `.${file.name.split('.').pop().toLowerCase()}`;
+                return allowed.some((rule) => rule === extension || (rule.endsWith('/*') && file.type.startsWith(rule.slice(0, -1))));
+            };
+
+            input.addEventListener('change', updateSelection);
+            ['dragenter', 'dragover'].forEach((eventName) => dropZone.addEventListener(eventName, (event) => {
+                event.preventDefault();
+                dropZone.classList.add('is-drag-over');
+            }));
+            ['dragleave', 'dragend'].forEach((eventName) => dropZone.addEventListener(eventName, () => {
+                dropZone.classList.remove('is-drag-over');
+            }));
+            dropZone.addEventListener('drop', (event) => {
+                event.preventDefault();
+                dropZone.classList.remove('is-drag-over');
+                const files = Array.from(event.dataTransfer.files).filter(acceptedFile);
+                const transfer = new DataTransfer();
+                (input.multiple ? files : files.slice(0, 1)).forEach((file) => transfer.items.add(file));
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+
+            updateSelection();
+        });
+    });
+    </script>
 </body>
 </html>
