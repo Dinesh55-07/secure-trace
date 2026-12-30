@@ -1,0 +1,13 @@
+services:
+  securetrace:
+    build: .
+    ports:
+      - "5000:5000"
+    env_file:
+      - .env
+    volumes:
+      - ./securetrace.db:/app/securetrace.db
+      - ./uploads:/app/uploads
+      - ./watermarked_pdfs:/app/watermarked_pdfs
+      - ./watermarked_sources:/app/watermarked_sources
+      - ./temp_images:/app/temp_images
